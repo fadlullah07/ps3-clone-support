@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""ps3-pair - cable-pair a PS3/PS4-style controller for BlueZ's sixaxis plugin.
+
+BlueZ refuses to run sixaxis cable pairing unless a Bluetooth agent is
+registered to auto-approve the authorization request.  This starts a
+temporary NoInputNoOutput agent, waits for the controller to be plugged in
+over USB, and exits as soon as BlueZ finished cable pairing.
+
+Run it as your normal desktop user (not sudo), then plug in the cable.
+
+Exit codes:
+  0  controller is (or just became) cable-paired
+  1  timeout / failure
+  2  bad environment (D-Bus, agent registration, ...)
+"""
+
+import argparse
+import re
+import sys
+import time
+
+import dbus
+import dbus.service
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+AGENT_PATH = "/org/bluez/ps3pair"
+
+# Devices the BlueZ sixaxis plugin has cable-pairing support for.
+VID = 0x054C
+PIDS = {
+    0x0268,  # PS3 / Sixaxis / PS3 clones
+    0x042F,  # Navigation Controller
+    0x05C4,  # DualShock 4
+    0x09CC,  # DualShock 4 (second revision)
+}
+
+MODALIAS_RE = re.compile(r"usb:v([0-9A-Fa-f]{4})p([0-9A-Fa-f]{4})d")
+
+
+def log(msg):
+    print("%s %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def device_name(props, path):
+    return str(props.get("Alias") or props.get("Name") or path)
+
+
+def is_supported(props):
+    modalias = str(props.get("Modalias", ""))
+    match = MODALIAS_RE.match(modalias)
+    if not match:
+        return False
+    vid, pid = int(match.group(1), 16), int(match.group(2), 16)
+    return vid == VID and pid in PIDS
+
+
+def list_devices(bus):
+    manager = dbus.Interface(
+        bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager"
+    )
+    try:
+        objects = manager.GetManagedObjects()
+    except dbus.DBusException as err:
+        log("Cannot query BlueZ: %s" % err.get_dbus_message())
+        sys.exit(2)
+
+    devices = []
+    for path, interfaces in objects.items():
+        props = interfaces.get("org.bluez.Device1")
+        if props is not None:
+            devices.append({"path": str(path), "props": props})
+    return devices
+
+
+def is_cable_paired(bus):
+    for dev in list_devices(bus):
+        if is_supported(dev["props"]) and bool(dev["props"].get("CablePairing", False)):
+            return dev
+    return None
+
+
+def remove_device(bus, dev):
+    props_iface = dbus.Interface(
+        bus.get_object("org.bluez", dev["path"]),
+        "org.freedesktop.DBus.Properties",
+    )
+    adapter_path = str(props_iface.Get("org.bluez.Device1", "Adapter"))
+    adapter = dbus.Interface(
+        bus.get_object("org.bluez", adapter_path), "org.bluez.Adapter1"
+    )
+    address = str(dev["props"].get("Address", ""))
+    log("Removing %s (%s) from BlueZ" % (device_name(dev["props"], dev["path"]), address))
+    adapter.RemoveDevice(address)
+
+
+def set_trusted(bus, dev):
+    try:
+        props_iface = dbus.Interface(
+            bus.get_object("org.bluez", dev["path"]),
+            "org.freedesktop.DBus.Properties",
+        )
+        props_iface.Set("org.bluez.Device1", "Trusted", dbus.Boolean(True))
+        log("Marked device as trusted")
+    except dbus.DBusException as err:
+        log("Could not set Trusted (harmless): %s" % err.get_dbus_message())
+
+
+class Agent(dbus.service.Object):
+    """Pairing agent that approves everything (temporary, only while we run)."""
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Release(self):
+        log("agent: Release")
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
+    def RequestPinCode(self, device):
+        log("agent: RequestPinCode -> 0000")
+        return "0000"
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def DisplayPinCode(self, device, pincode):
+        log("agent: DisplayPinCode %s" % pincode)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
+    def RequestPasskey(self, device):
+        log("agent: RequestPasskey -> 0")
+        return dbus.UInt32(0)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
+    def DisplayPasskey(self, device, passkey, entered):
+        log("agent: DisplayPasskey %06d" % passkey)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
+    def RequestConfirmation(self, device, passkey):
+        log("agent: RequestConfirmation %06d -> ACCEPT" % passkey)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
+    def RequestAuthorization(self, device):
+        log("agent: RequestAuthorization -> ACCEPT")
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def AuthorizeService(self, device, uuid):
+        log("agent: AuthorizeService %s -> ACCEPT" % uuid)
+
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Cancel(self):
+        log("agent: Cancel")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Cable-pair a PS3/PS4-style controller for BlueZ sixaxis."
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="remove matching controllers from BlueZ before pairing again",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="only report cable-pairing state and exit",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=180,
+        metavar="SECONDS",
+        help="give up after this many seconds (default: 180)",
+    )
+    args = parser.parse_args()
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+
+    if args.status:
+        found = False
+        for dev in list_devices(bus):
+            if not is_supported(dev["props"]):
+                continue
+            found = True
+            log(
+                "%s  %s  CablePairing=%s"
+                % (
+                    device_name(dev["props"], dev["path"]),
+                    dev["props"].get("Address", "?"),
+                    "yes" if dev["props"].get("CablePairing", False) else "no",
+                )
+            )
+        if not found:
+            log("No PS3/PS4-style controller known to BlueZ")
+        return 0
+
+    paired = is_cable_paired(bus)
+    if paired and not args.force:
+        log(
+            "Already cable-paired: %s (%s)"
+            % (device_name(paired["props"], paired["path"]),
+               paired["props"].get("Modalias", "?"))
+        )
+        log("Just press the PS button to connect over Bluetooth.")
+        log("Use --force to redo cable pairing.")
+        return 0
+
+    if args.force:
+        for dev in list_devices(bus):
+            if is_supported(dev["props"]):
+                try:
+                    remove_device(bus, dev)
+                except dbus.DBusException as err:
+                    log("Could not remove device: %s" % err.get_dbus_message())
+
+    agent = Agent(bus, AGENT_PATH)
+    manager = dbus.Interface(
+        bus.get_object("org.bluez", "/org/bluez"), "org.bluez.AgentManager1"
+    )
+    try:
+        manager.RegisterAgent(AGENT_PATH, "NoInputNoOutput")
+        manager.RequestDefaultAgent(AGENT_PATH)
+    except dbus.DBusException as err:
+        log("Could not register pairing agent: %s" % err.get_dbus_message())
+        return 2
+
+    log("Pairing agent registered (temporary).")
+    log("Plug the controller in with a USB data cable now.")
+    log("Waiting up to %d seconds for cable pairing..." % args.timeout)
+
+    state = {"seen": False, "code": 1}
+    deadline = time.monotonic() + args.timeout
+    loop = GLib.MainLoop()
+
+    def poll():
+        for dev in list_devices(bus):
+            if not is_supported(dev["props"]):
+                continue
+            if not state["seen"]:
+                state["seen"] = True
+                log(
+                    "Detected %s (%s), waiting for BlueZ sixaxis setup..."
+                    % (device_name(dev["props"], dev["path"]),
+                       dev["props"].get("Modalias", "?"))
+                )
+            if bool(dev["props"].get("CablePairing", False)):
+                log(
+                    "Cable pairing complete: %s (%s)"
+                    % (device_name(dev["props"], dev["path"]),
+                       dev["props"].get("Modalias", "?"))
+                )
+                set_trusted(bus, dev)
+                state["code"] = 0
+                loop.quit()
+                return False
+
+        if time.monotonic() >= deadline:
+            log("Timed out. Is the controller plugged in with a data cable?")
+            log("If BlueZ already knows the device, try:  ps3-pair --force")
+            loop.quit()
+            return False
+
+        return True
+
+    GLib.timeout_add(500, poll)
+    loop.run()
+
+    if state["code"] == 0:
+        log("Unplug the USB cable and press the PS button.")
+    return state["code"]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

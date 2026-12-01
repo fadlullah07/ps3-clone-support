@@ -1,0 +1,14 @@
+# BlueZ treats HID connections as "Sony PS3" if the HID name and the
+# HID_ID match an entry in the built-in sixaxis plugin whitelist.
+# Cheap PS3 clones often report the correct PS3 ID but their own name
+# (e.g. "GUO HUA PS3 GamePad"), so the plugin ignores them.
+#
+# Matching on HID_ID (bus 0003 = USB) instead of a device name makes this
+# work for any PS3-protocol clone, not just one model.
+ACTION=="add|change", SUBSYSTEM=="hid", ENV{HID_ID}=="0003:0000054C:00000268", ENV{HID_NAME}="SHANWAN PS3 GamePad"
+
+# DualShock 4 style clones (cable pairing over USB, DS4 feature reports).
+# Genuine DS4s already report "Wireless Controller", so this is a no-op
+# for them.
+ACTION=="add|change", SUBSYSTEM=="hid", ENV{HID_ID}=="0003:0000054C:000005C4", ENV{HID_NAME}="Wireless Controller"
+ACTION=="add|change", SUBSYSTEM=="hid", ENV{HID_ID}=="0003:0000054C:000009CC", ENV{HID_NAME}="Wireless Controller"
