@@ -3,15 +3,23 @@
 Make cheap "PS3" controllers work over **Bluetooth** on Linux by using
 BlueZ's built-in `sixaxis` cable-pairing plugin.
 
-Tested on Arch Linux (bluez 5.87) with a `054c:0268` clone sold as
-"GUO HUA PS3 GamePad" / "PLAYSTATION(R)3Controller-ghic".
+Tested on Arch Linux (bluez 5.87) and Debian 13 (bluez 5.82) with a
+`054c:0268` clone sold as "GUO HUA PS3 GamePad" /
+"PLAYSTATION(R)3Controller-ghic".
 
 ## Why this is needed
 
 BlueZ's `sixaxis` plugin performs *cable pairing*: it writes your adapter's
-Bluetooth address into the controller over USB, injects the PS3 HID SDP
-record and PnP ID, and marks the device `CablePairing: yes`. Without that,
-cheap clones cannot connect over Bluetooth at all.
+Bluetooth address into the controller over USB and injects the PS3 HID SDP
+record and PnP ID. Without that, cheap clones cannot connect over Bluetooth
+at all.
+
+BlueZ 5.87+ also exposes the result as the `CablePairing` property. Debian
+12 (bluez 5.66) and Debian 13 (bluez 5.82) predate that property: there a
+successful setup is visible as the device staying in BlueZ (and being
+`Trusted`), not as `CablePairing: yes`. Not trusting and persisting the
+device matters: a later USB plug while no agent is running makes `sixaxis`
+tear the device down again.
 
 The plugin only acts on devices matching its whitelist
 (`profiles/input/sixaxis.h`):
@@ -68,6 +76,11 @@ Distro notes:
 - `ps3-pair` needs the *system* Python. If `python3` on your `PATH` is a
   pyenv/conda interpreter, run it explicitly:
   `/usr/bin/python3 /usr/local/bin/ps3-pair`.
+- On bluez older than 5.87 there is no `CablePairing` property.
+  `ps3-pair` detects that and instead waits for the device to persist after
+  the sixaxis authorization, then sets `Trusted=true`. You can check the
+  result with `ps3-pair --status`; it prints
+  `CablePairing=n/a (BlueZ < 5.87) Trusted=yes`.
 
 ## Install
 
@@ -111,8 +124,11 @@ Useful flags:
 bluetoothctl info <MAC> | grep -E 'Name|Trusted|Paired|Bonded|CablePairing|Modalias'
 ```
 
-Expected: `CablePairing: yes` and `Modalias: usb:v054Cp0268d0000` (native
-PS3 identity, not `v054Cp05C4`). The kernel should bind `hid-sony`:
+Expected on bluez 5.87+: `CablePairing: yes`. On older bluez there is no
+such property; expect `Trusted: yes` and the device staying in
+`bluetoothctl devices`. In both cases `Modalias` should be
+`usb:v054Cp0268d0000` (native PS3 identity, not `v054Cp05C4`). The kernel
+should bind `hid-sony`:
 
 ```bash
 journalctl -k | grep -i sony

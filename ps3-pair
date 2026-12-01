@@ -8,6 +8,11 @@ over USB, and exits as soon as BlueZ finished cable pairing.
 
 Run it as your normal desktop user (not sudo), then plug in the cable.
 
+BlueZ 5.87 and newer expose a "CablePairing" property.  Debian 12/13 ship
+BlueZ 5.66/5.82, which do not; there a successful setup is detected by the
+device staying registered in BlueZ after the sixaxis authorization, and the
+device is then marked Trusted so later USB plugs do not wipe it again.
+
 Exit codes:
   0  controller is (or just became) cable-paired
   1  timeout / failure
@@ -36,6 +41,11 @@ PIDS = {
 }
 
 MODALIAS_RE = re.compile(r"usb:v([0-9A-Fa-f]{4})p([0-9A-Fa-f]{4})d")
+DEV_PATH_RE = re.compile(r"dev_([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})")
+
+# BlueZ < 5.87 removes the device immediately when the sixaxis ioctl fails,
+# so a short grace period is enough to tell success from failure.
+SETTLE_SECONDS = 5
 
 
 def log(msg):
@@ -53,6 +63,20 @@ def is_supported(props):
         return False
     vid, pid = int(match.group(1), 16), int(match.group(2), 16)
     return vid == VID and pid in PIDS
+
+
+def cable_pairing_property(props):
+    """True/False if BlueZ exposes CablePairing, None if it is too old."""
+    if "CablePairing" in props:
+        return bool(props["CablePairing"])
+    return None
+
+
+def address_from_path(path):
+    match = DEV_PATH_RE.search(str(path))
+    if not match:
+        return None
+    return match.group(1).replace("_", ":").upper()
 
 
 def list_devices(bus):
@@ -73,9 +97,17 @@ def list_devices(bus):
     return devices
 
 
+def supported_devices(bus):
+    return [dev for dev in list_devices(bus) if is_supported(dev["props"])]
+
+
 def is_cable_paired(bus):
-    for dev in list_devices(bus):
-        if is_supported(dev["props"]) and bool(dev["props"].get("CablePairing", False)):
+    for dev in supported_devices(bus):
+        props = dev["props"]
+        cable_pairing = cable_pairing_property(props)
+        if cable_pairing is True:
+            return dev
+        if cable_pairing is None and bool(props.get("Trusted", False)):
             return dev
     return None
 
@@ -109,6 +141,10 @@ def set_trusted(bus, dev):
 class Agent(dbus.service.Object):
     """Pairing agent that approves everything (temporary, only while we run)."""
 
+    def __init__(self, bus, path, on_authorized):
+        super().__init__(bus, path)
+        self.on_authorized = on_authorized
+
     @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Release(self):
         log("agent: Release")
@@ -134,14 +170,17 @@ class Agent(dbus.service.Object):
     @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
     def RequestConfirmation(self, device, passkey):
         log("agent: RequestConfirmation %06d -> ACCEPT" % passkey)
+        self.on_authorized(device)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
     def RequestAuthorization(self, device):
         log("agent: RequestAuthorization -> ACCEPT")
+        self.on_authorized(device)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
     def AuthorizeService(self, device, uuid):
         log("agent: AuthorizeService %s -> ACCEPT" % uuid)
+        self.on_authorized(device)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Cancel(self):
@@ -176,18 +215,21 @@ def main():
 
     if args.status:
         found = False
-        for dev in list_devices(bus):
-            if not is_supported(dev["props"]):
-                continue
+        for dev in supported_devices(bus):
             found = True
-            log(
-                "%s  %s  CablePairing=%s"
-                % (
-                    device_name(dev["props"], dev["path"]),
-                    dev["props"].get("Address", "?"),
-                    "yes" if dev["props"].get("CablePairing", False) else "no",
+            props = dev["props"]
+            cable_pairing = cable_pairing_property(props)
+            if cable_pairing is None:
+                state = "CablePairing=n/a (BlueZ < 5.87) Trusted=%s Connected=%s" % (
+                    "yes" if props.get("Trusted", False) else "no",
+                    "yes" if props.get("Connected", False) else "no",
                 )
-            )
+            else:
+                state = "CablePairing=%s Connected=%s" % (
+                    "yes" if cable_pairing else "no",
+                    "yes" if props.get("Connected", False) else "no",
+                )
+            log("%s  %s  %s" % (device_name(props, dev["path"]), props.get("Address", "?"), state))
         if not found:
             log("No PS3/PS4-style controller known to BlueZ")
         return 0
@@ -204,14 +246,24 @@ def main():
         return 0
 
     if args.force:
-        for dev in list_devices(bus):
-            if is_supported(dev["props"]):
-                try:
-                    remove_device(bus, dev)
-                except dbus.DBusException as err:
-                    log("Could not remove device: %s" % err.get_dbus_message())
+        for dev in supported_devices(bus):
+            try:
+                remove_device(bus, dev)
+            except dbus.DBusException as err:
+                log("Could not remove device: %s" % err.get_dbus_message())
 
-    agent = Agent(bus, AGENT_PATH)
+    state = {
+        "seen": False,
+        "code": 1,
+        "authorized_addr": None,
+        "authorized_at": None,
+    }
+
+    def note_authorized(device_path):
+        state["authorized_addr"] = address_from_path(device_path)
+        state["authorized_at"] = time.monotonic()
+
+    agent = Agent(bus, AGENT_PATH, note_authorized)
     manager = dbus.Interface(
         bus.get_object("org.bluez", "/org/bluez"), "org.bluez.AgentManager1"
     )
@@ -226,33 +278,66 @@ def main():
     log("Plug the controller in with a USB data cable now.")
     log("Waiting up to %d seconds for cable pairing..." % args.timeout)
 
-    state = {"seen": False, "code": 1}
     deadline = time.monotonic() + args.timeout
     loop = GLib.MainLoop()
 
+    def finish(dev, reason):
+        log(
+            "Cable pairing complete: %s (%s) - %s"
+            % (device_name(dev["props"], dev["path"]),
+               dev["props"].get("Modalias", "?"), reason)
+        )
+        set_trusted(bus, dev)
+        log("Unplug the USB cable and press the PS button.")
+        state["code"] = 0
+        loop.quit()
+        return False
+
     def poll():
-        for dev in list_devices(bus):
-            if not is_supported(dev["props"]):
-                continue
+        now = time.monotonic()
+        devices = supported_devices(bus)
+
+        for dev in devices:
+            props = dev["props"]
             if not state["seen"]:
                 state["seen"] = True
                 log(
                     "Detected %s (%s), waiting for BlueZ sixaxis setup..."
-                    % (device_name(dev["props"], dev["path"]),
-                       dev["props"].get("Modalias", "?"))
+                    % (device_name(props, dev["path"]), props.get("Modalias", "?"))
                 )
-            if bool(dev["props"].get("CablePairing", False)):
-                log(
-                    "Cable pairing complete: %s (%s)"
-                    % (device_name(dev["props"], dev["path"]),
-                       dev["props"].get("Modalias", "?"))
-                )
-                set_trusted(bus, dev)
-                state["code"] = 0
-                loop.quit()
-                return False
 
-        if time.monotonic() >= deadline:
+            cable_pairing = cable_pairing_property(props)
+            if cable_pairing is True:
+                return finish(dev, "BlueZ reported CablePairing")
+
+            if cable_pairing is None:
+                # BlueZ 5.66/5.82: no CablePairing property.  The plugin
+                # removes the device when the ioctl fails, so a device that
+                # is still registered after the agent accepted means the
+                # adapter address was written.
+                if bool(props.get("Connected", False)):
+                    return finish(dev, "controller connected over Bluetooth")
+                if (
+                    state["authorized_addr"] == str(props.get("Address", "")).upper()
+                    and state["authorized_at"] is not None
+                    and now - state["authorized_at"] >= SETTLE_SECONDS
+                ):
+                    return finish(
+                        dev,
+                        "device persisted after sixaxis setup (BlueZ < 5.87)",
+                    )
+
+        if state["authorized_at"] is not None and not devices:
+            if state["authorized_addr"]:
+                log(
+                    "BlueZ removed the device after authorization; sixaxis "
+                    "setup failed. Re-run ps3-pair and make sure the USB "
+                    "cable is a data cable."
+                )
+            state["authorized_addr"] = None
+            state["authorized_at"] = None
+
+        if now >= deadline:
             log("Timed out. Is the controller plugged in with a data cable?")
             log("If BlueZ already knows the device, try:  ps3-pair --force")
             loop.quit()
@@ -264,7 +349,7 @@ def main():
     loop.run()
 
     if state["code"] == 0:
-        log("Unplug the USB cable and press the PS button.")
+        log("Done.")
     return state["code"]
 
 
