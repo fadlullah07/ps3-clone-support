@@ -36,6 +36,39 @@ Two more pieces are required:
    `Authentication attempt without agent` otherwise. This kit ships
    `ps3-pair`, which runs one only while you are pairing.
 
+## Dependencies
+
+Everything comes from the normal distribution repositories.
+
+Arch Linux:
+
+```bash
+sudo pacman -S --needed bluez python-dbus python-gobject
+```
+
+Debian 12/13 and Ubuntu:
+
+```bash
+sudo apt install bluez python3-dbus python3-gi
+```
+
+Optional: `evtest` for testing, `bluez-tools` (`bt-agent`) if you prefer it
+over `ps3-pair`.
+
+Both Debian 12 (bluez 5.66) and Debian 13 (bluez 5.82) build the `sixaxis`
+plugin into `bluetoothd` with the `SHANWAN PS3 GamePad` whitelist entry, and
+both ship `/etc/bluetooth/input.conf` and `bluetoothctl`.
+
+Distro notes:
+
+- Debian ships the line commented as `#ClassicBondedOnly=true`; `install.sh`
+  appends an uncommented `ClassicBondedOnly=false`, which wins.
+- Debian's daemon lives at `/usr/libexec/bluetooth/bluetoothd`; this kit does
+  not reference the binary path, only the service and D-Bus.
+- `ps3-pair` needs the *system* Python. If `python3` on your `PATH` is a
+  pyenv/conda interpreter, run it explicitly:
+  `/usr/bin/python3 /usr/local/bin/ps3-pair`.
+
 ## Install
 
 ```bash
